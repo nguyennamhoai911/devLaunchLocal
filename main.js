@@ -6,6 +6,7 @@ const net = require('net');
 const readline = require('readline');
 const ServiceManager = require('./service-manager');
 const McpHandler = require('./mcp-handler');
+const { detectInstalledIdes, openDirectoryWithIde } = require('./ide-detector');
 
 // ── Check Stdio MCP Mode early ────────────────────────────────────────────────
 const isMcpMode = process.argv.includes('--mcp') || process.argv.includes('mcp');
@@ -196,99 +197,7 @@ function runStandaloneHeadless(serviceManager) {
   });
 
   // Headless context: requireApproval auto-denies mutating actions
-  const context = {
-    listServices: async () => {
-      const data = serviceManager.loadData();
-      return data.services;
-    },
-    startService: async (id) => {
-      const data = serviceManager.loadData();
-      if (data.mcpRequireApproval) {
-        process.stderr.write(`[MCP Audit] start_service denied: requireApproval is enabled but running headless.\n`);
-        return false;
-      }
-      const s = data.services.find(x => x.id === id);
-      if (!s) return false;
-      return serviceManager.startService(s);
-    },
-    stopService: async (id) => {
-      const data = serviceManager.loadData();
-      if (data.mcpRequireApproval) {
-        process.stderr.write(`[MCP Audit] stop_service denied: requireApproval is enabled but running headless.\n`);
-        return;
-      }
-      await serviceManager.stopService(id);
-    },
-    restartService: async (id) => {
-      const data = serviceManager.loadData();
-      if (data.mcpRequireApproval) {
-        process.stderr.write(`[MCP Audit] restart_service denied: requireApproval is enabled but running headless.\n`);
-        return false;
-      }
-      const s = data.services.find(x => x.id === id);
-      if (!s) return false;
-      await serviceManager.stopService(id);
-      return serviceManager.startService(s);
-    },
-    getLogs: async (id) => {
-      return serviceManager.getLogs(id);
-    },
-    addService: async (serviceData) => {
-      const data = serviceManager.loadData();
-      if (data.mcpRequireApproval) {
-        process.stderr.write(`[MCP Audit] add_service denied: requireApproval is enabled but running headless.\n`);
-        return null;
-      }
-      if (data.services.some(s => s.name === serviceData.name && s.project === serviceData.project)) {
-        return null;
-      }
-      const newService = {
-        id: serviceManager.generateServiceId(data.services),
-        name: serviceData.name,
-        project: serviceData.project,
-        cmd: serviceData.cmd,
-        dir: serviceData.dir,
-        url: serviceData.localUrl || '',
-        localUrl: serviceData.localUrl || '',
-        networkUrl: '',
-        status: 'stopped',
-        color: '#CCFF00'
-      };
-      data.services.push(newService);
-      serviceManager.saveData(data, `Add service ${serviceData.name}`);
-      return newService;
-    },
-    deleteService: async (id) => {
-      const data = serviceManager.loadData();
-      if (data.mcpRequireApproval) {
-        process.stderr.write(`[MCP Audit] delete_service denied: requireApproval is enabled but running headless.\n`);
-        return;
-      }
-      const s = data.services.find(x => x.id === id);
-      if (!s) return;
-      await serviceManager.stopService(id);
-      data.services = data.services.filter(x => x.id !== id);
-      serviceManager.saveData(data, `Delete service ${s.name}`);
-    },
-    setProjectPath: async (project, path) => {
-      const data = serviceManager.loadData();
-      if (!data.projects) data.projects = {};
-      if (!data.projects[project]) data.projects[project] = {};
-      data.projects[project].path = path;
-      process.stderr.write(`[MCP Audit] Headless client setting project path for: ${project}\n`);
-      serviceManager.saveData(data, `Set project path for ${project}`);
-      return true;
-    },
-    setProjectLogo: async (project, logo) => {
-      const data = serviceManager.loadData();
-      if (!data.projects) data.projects = {};
-      if (!data.projects[project]) data.projects[project] = {};
-      data.projects[project].logo = logo;
-      process.stderr.write(`[MCP Audit] Headless client setting project logo for: ${project}\n`);
-      serviceManager.saveData(data, `Set project logo for ${project}`);
-      return true;
-    }
-  };
+  const context = buildMcpContext(serviceManager, { headless: true, clientLabel: 'Headless client' });
 
   const rl = readline.createInterface({ input: process.stdin });
   rl.on('line', async (line) => {
@@ -539,62 +448,411 @@ function updateMcpStatusFrontend() {
 }
 
 function createMcpContext(clientName) {
+  return buildMcpContext(serviceManager, { headless: false, clientLabel: `Client ${clientName}` });
+}
+
+function buildMcpContext(sm, { headless = false, clientLabel = 'Client' } = {}) {
+  const isDenied = (action) => {
+    const data = sm.loadData();
+    if (headless && data.mcpRequireApproval) {
+      process.stderr.write(`[MCP Audit] ${action} denied: requireApproval is enabled but running headless.\n`);
+      return true;
+    }
+    return false;
+  };
+
+  const touchProj = (data, proj) => {
+    if (!proj) return;
+    if (!data.projects) data.projects = {};
+    if (!data.projects[proj]) data.projects[proj] = {};
+    data.projects[proj].lastUsedAt = Date.now();
+  };
+
   return {
+    getOverview: async () => {
+      const data = sm.loadData();
+      const projNames = [...new Set([
+        ...(data.services || []).map(s => s.project),
+        ...Object.keys(data.projects || {})
+      ])].filter(Boolean);
+
+      const runningServices = (data.services || [])
+        .filter(s => s.status === 'running')
+        .map(s => ({
+          id: s.id,
+          name: s.name,
+          project: s.project,
+          localUrl: s.localUrl || s.url || '',
+          networkUrl: s.networkUrl || '',
+          pid: sm.pids[s.id] || null
+        }));
+
+      const erroredServices = (data.services || [])
+        .filter(s => s.status === 'error')
+        .map(s => ({ id: s.id, name: s.name, project: s.project, cmd: s.cmd }));
+
+      const recentProjects = projNames
+        .map(p => ({ name: p, lastUsedAt: data.projects?.[p]?.lastUsedAt || 0, pinned: !!data.projects?.[p]?.pinned }))
+        .filter(p => p.lastUsedAt > 0)
+        .sort((a, b) => b.lastUsedAt - a.lastUsedAt)
+        .slice(0, 5);
+
+      return {
+        totalProjects: projNames.length,
+        totalServices: (data.services || []).length,
+        runningCount: runningServices.length,
+        errorCount: erroredServices.length,
+        runningServices,
+        erroredServices,
+        recentProjects,
+        preferences: {
+          sortBy: data.sortBy || 'custom',
+          sortDir: data.sortDir || 'asc',
+          defaultIde: data.defaultIde || '',
+          mcpPort: data.mcpPort || 20263
+        }
+      };
+    },
+
+    listProjects: async () => {
+      const data = sm.loadData();
+      const projNames = [...new Set([
+        ...(data.services || []).map(s => s.project),
+        ...Object.keys(data.projects || {})
+      ])].filter(Boolean);
+
+      return projNames.map(name => {
+        const meta = data.projects?.[name] || {};
+        const svcs = (data.services || []).filter(s => s.project === name);
+        return {
+          name,
+          path: meta.path || '',
+          logo: meta.logo ? (meta.logo.startsWith('data:image/') ? '[base64 image]' : meta.logo) : '',
+          color: meta.color || svcs[0]?.color || '#CCFF00',
+          description: meta.description || '',
+          tags: Array.isArray(meta.tags) ? meta.tags : [],
+          pinned: !!meta.pinned,
+          preferredIde: meta.preferredIde || '',
+          repoUrl: meta.repoUrl || '',
+          autoStart: !!meta.autoStart,
+          collapsed: !!meta.collapsed,
+          createdAt: meta.createdAt || '',
+          lastUsedAt: meta.lastUsedAt || 0,
+          hasEnv: !!(meta.env && String(meta.env).trim()),
+          serviceCount: svcs.length,
+          runningCount: svcs.filter(s => s.status === 'running').length,
+          services: svcs.map(s => ({ id: s.id, name: s.name, status: s.status, cmd: s.cmd, localUrl: s.localUrl || s.url || '' }))
+        };
+      });
+    },
+
     listServices: async () => {
-      const data = serviceManager.loadData();
+      const data = sm.loadData();
       return data.services;
     },
+
     startService: async (id) => {
-      const data = serviceManager.loadData();
+      if (isDenied('start_service')) return false;
+      const data = sm.loadData();
       const s = data.services.find(x => x.id === id);
       if (!s) return false;
-      console.error(`[MCP Audit] Client ${clientName} starting service: ${s.name}`);
-      return serviceManager.startService(s);
+      touchProj(data, s.project);
+      sm.saveData(data, `MCP Touch: ${s.project}`, true);
+      console.error(`[MCP Audit] ${clientLabel} starting service: ${s.name}`);
+      return sm.startService(s);
     },
+
     stopService: async (id) => {
-      const data = serviceManager.loadData();
+      if (isDenied('stop_service')) return;
+      const data = sm.loadData();
       const s = data.services.find(x => x.id === id);
       if (!s) return;
-      console.error(`[MCP Audit] Client ${clientName} stopping service: ${s.name}`);
-      await serviceManager.stopService(id);
+      console.error(`[MCP Audit] ${clientLabel} stopping service: ${s.name}`);
+      await sm.stopService(id);
     },
+
     restartService: async (id) => {
-      const data = serviceManager.loadData();
+      if (isDenied('restart_service')) return false;
+      const data = sm.loadData();
       const s = data.services.find(x => x.id === id);
       if (!s) return false;
-      console.error(`[MCP Audit] Client ${clientName} restarting service: ${s.name}`);
-      return serviceManager.restartService(s);
+      touchProj(data, s.project);
+      sm.saveData(data, `MCP Touch: ${s.project}`, true);
+      console.error(`[MCP Audit] ${clientLabel} restarting service: ${s.name}`);
+      return sm.restartService(s);
     },
+
+    sendServiceInput: async (id, input) => {
+      if (isDenied('send_service_input')) return false;
+      console.error(`[MCP Audit] ${clientLabel} sending stdin to service ID ${id}`);
+      return sm.sendInput(id, input);
+    },
+
     getLogs: async (id) => {
-      return serviceManager.getLogs(id);
+      return sm.getLogs(id);
     },
+
+    clearLogs: async (id) => {
+      return sm.clearLogs(id);
+    },
+
     addService: async (serviceData) => {
-      console.error(`[MCP Audit] Client ${clientName} adding service: ${serviceData.name}`);
-      return serviceManager.addService(serviceData);
+      if (isDenied('add_service')) return null;
+      const data = sm.loadData();
+      if (data.services.some(s => s.name === serviceData.name && s.project === serviceData.project)) {
+        return null;
+      }
+      const newService = {
+        id: sm.generateServiceId(data.services),
+        name: serviceData.name,
+        project: serviceData.project,
+        cmd: serviceData.cmd,
+        dir: serviceData.dir,
+        url: serviceData.localUrl || '',
+        localUrl: serviceData.localUrl || '',
+        networkUrl: serviceData.networkUrl || '',
+        status: 'stopped',
+        color: serviceData.color || data.projects?.[serviceData.project]?.color || '#CCFF00'
+      };
+      data.services.push(newService);
+      if (!data.projects) data.projects = {};
+      if (!data.projects[serviceData.project]) {
+        data.projects[serviceData.project] = {
+          path: serviceData.dir,
+          createdAt: new Date().toISOString().slice(0, 10)
+        };
+      }
+      console.error(`[MCP Audit] ${clientLabel} adding service: ${serviceData.name}`);
+      sm.saveData(data, `Add service ${serviceData.name}`);
+      return newService;
     },
+
+    updateService: async (id, updates) => {
+      if (isDenied('update_service')) return null;
+      const data = sm.loadData();
+      const idx = data.services.findIndex(x => Number(x.id) === Number(id));
+      if (idx === -1) return null;
+      const s = data.services[idx];
+      if (updates.newName !== undefined) s.name = String(updates.newName).trim() || s.name;
+      if (updates.newProject !== undefined) s.project = String(updates.newProject).trim() || s.project;
+      if (updates.cmd !== undefined) s.cmd = updates.cmd;
+      if (updates.dir !== undefined) s.dir = updates.dir;
+      if (updates.localUrl !== undefined) { s.localUrl = updates.localUrl; s.url = updates.localUrl; }
+      if (updates.networkUrl !== undefined) s.networkUrl = updates.networkUrl;
+      if (updates.color !== undefined) s.color = updates.color;
+      console.error(`[MCP Audit] ${clientLabel} updating service: ${s.name}`);
+      sm.saveData(data, `Update service ${s.name}`);
+      return s;
+    },
+
     deleteService: async (id) => {
-      const data = serviceManager.loadData();
+      if (isDenied('delete_service')) return;
+      const data = sm.loadData();
       const s = data.services.find(x => x.id === id);
       if (!s) return;
-      console.error(`[MCP Audit] Client ${clientName} deleting service: ${s.name}`);
-      await serviceManager.deleteService(id);
+      console.error(`[MCP Audit] ${clientLabel} deleting service: ${s.name}`);
+      await sm.deleteService(id);
     },
-    setProjectPath: async (project, path) => {
-      const data = serviceManager.loadData();
+
+    updateProject: async (projectName, updates) => {
+      if (isDenied('update_project')) return null;
+      const data = sm.loadData();
       if (!data.projects) data.projects = {};
-      if (!data.projects[project]) data.projects[project] = {};
-      data.projects[project].path = path;
-      console.error(`[MCP Audit] Client ${clientName} setting project path for: ${project}`);
-      serviceManager.saveData(data, `Set project path for ${project}`);
+      let targetName = projectName;
+
+      if (updates.newName && updates.newName.trim() && updates.newName.trim() !== projectName) {
+        const nextName = updates.newName.trim();
+        (data.services || []).forEach(s => {
+          if (s.project === projectName) s.project = nextName;
+        });
+        data.projects[nextName] = { ...(data.projects[projectName] || {}), ...(data.projects[nextName] || {}) };
+        delete data.projects[projectName];
+        if (Array.isArray(data.projectOrder)) {
+          data.projectOrder = [...new Set(data.projectOrder.map(p => (p === projectName ? nextName : p)))];
+        }
+        targetName = nextName;
+      }
+
+      if (!data.projects[targetName]) data.projects[targetName] = {};
+      const meta = data.projects[targetName];
+
+      if (updates.path !== undefined) meta.path = updates.path;
+      if (updates.logo !== undefined) meta.logo = updates.logo || null;
+      if (updates.color !== undefined) {
+        meta.color = updates.color;
+        if (updates.syncColorToServices) {
+          (data.services || []).forEach(s => {
+            if (s.project === targetName) s.color = updates.color;
+          });
+        }
+      }
+      if (updates.description !== undefined) meta.description = updates.description;
+      if (updates.tags !== undefined) {
+        meta.tags = Array.isArray(updates.tags)
+          ? updates.tags.map(t => String(t).trim()).filter(Boolean)
+          : String(updates.tags).split(',').map(t => t.trim()).filter(Boolean);
+      }
+      if (updates.pinned !== undefined) {
+        meta.pinned = !!updates.pinned;
+        if (meta.pinned) meta.pinnedAt = meta.pinnedAt || Date.now();
+        else delete meta.pinnedAt;
+      }
+      if (updates.preferredIde !== undefined) meta.preferredIde = updates.preferredIde;
+      if (updates.repoUrl !== undefined) meta.repoUrl = updates.repoUrl;
+      if (updates.autoStart !== undefined) meta.autoStart = !!updates.autoStart;
+      if (updates.collapsed !== undefined) meta.collapsed = !!updates.collapsed;
+      if (updates.createdAt !== undefined) meta.createdAt = updates.createdAt;
+      if (updates.env !== undefined) {
+        if (typeof updates.env === 'string') {
+          meta.env = updates.env;
+        } else if (updates.env && typeof updates.env === 'object') {
+          meta.env = Object.entries(updates.env).map(([k, v]) => `${k}=${v}`).join('\n');
+        }
+      }
+
+      console.error(`[MCP Audit] ${clientLabel} updated project: ${targetName}`);
+      sm.saveData(data, `MCP Update project ${targetName}`);
+      return { name: targetName, ...meta };
+    },
+
+    deleteProject: async (projectName) => {
+      if (isDenied('delete_project')) return false;
+      const data = sm.loadData();
+      const targetSvcs = (data.services || []).filter(s => s.project === projectName);
+      const exists = targetSvcs.length > 0 || !!(data.projects && data.projects[projectName]);
+      if (!exists) return false;
+
+      for (const s of targetSvcs) {
+        await sm.stopService(s.id);
+      }
+      data.services = (data.services || []).filter(s => s.project !== projectName);
+      if (data.projects) delete data.projects[projectName];
+      if (Array.isArray(data.projectOrder)) {
+        data.projectOrder = data.projectOrder.filter(p => p !== projectName);
+      }
+      console.error(`[MCP Audit] ${clientLabel} deleted project config: ${projectName}`);
+      sm.saveData(data, `MCP Delete project ${projectName}`);
       return true;
     },
+
+    projectAction: async (projectName, action) => {
+      if (isDenied(`${action}_project`)) return { project: projectName, action, affected: 0, denied: true };
+      const data = sm.loadData();
+      const svcs = (data.services || []).filter(s => s.project === projectName);
+      let affected = 0;
+
+      if (action === 'start' || action === 'restart') {
+        touchProj(data, projectName);
+        sm.saveData(data, `MCP Touch: ${projectName}`, true);
+      }
+
+      for (const s of svcs) {
+        if (action === 'start' && s.status !== 'running') {
+          if (sm.startService(s)) affected++;
+        } else if (action === 'stop' && s.status === 'running') {
+          await sm.stopService(s.id);
+          affected++;
+        } else if (action === 'restart') {
+          await sm.restartService(s);
+          affected++;
+        }
+      }
+      console.error(`[MCP Audit] ${clientLabel} ${action} project ${projectName} (${affected} services)`);
+      return { project: projectName, action, affected };
+    },
+
+    listIdes: async () => {
+      const data = sm.loadData();
+      return detectInstalledIdes(data.customIdes || []);
+    },
+
+    openProjectIde: async (projectName, ideId) => {
+      const data = sm.loadData();
+      const meta = data.projects?.[projectName] || {};
+      const dir = meta.path;
+      if (!dir) {
+        return { ok: false, error: `Project '${projectName}' has no root path configured.` };
+      }
+
+      if (ideId === 'explorer') {
+        const home = process.env.USERPROFILE || process.env.HOME || '';
+        const resolved = path.normalize(dir.replace(/^~[/\\]?/, home + path.sep));
+        await shell.openPath(resolved);
+        return { ok: true, name: 'Explorer' };
+      }
+
+      const targetIde = ideId || meta.preferredIde || data.defaultIde;
+      if (!targetIde) {
+        return { ok: false, error: `No ideId specified and project '${projectName}' has no preferredIde or global defaultIde.` };
+      }
+      return openDirectoryWithIde({
+        ideId: targetIde,
+        dir,
+        customIdes: data.customIdes || []
+      });
+    },
+
+    getAppSettings: async () => {
+      const data = sm.loadData();
+      return {
+        sortBy: data.sortBy || 'custom',
+        sortDir: data.sortDir || 'asc',
+        defaultIde: data.defaultIde || '',
+        customIdes: data.customIdes || [],
+        backupDir: data.backupDir || null,
+        mcpEnabled: !!data.mcpEnabled,
+        mcpPort: data.mcpPort || 20263,
+        recentCollapsed: !!data.recentCollapsed,
+        projectsCollapsed: !!data.projectsCollapsed,
+        openAtLogin: getStartupEnabled()
+      };
+    },
+
+    updateAppSettings: async (updates) => {
+      if (isDenied('update_app_settings')) return null;
+      const data = sm.loadData();
+      if (updates.sortBy !== undefined) data.sortBy = updates.sortBy;
+      if (updates.sortDir !== undefined) data.sortDir = updates.sortDir;
+      if (updates.defaultIde !== undefined) data.defaultIde = updates.defaultIde;
+      if (Array.isArray(updates.customIdes)) {
+        data.customIdes = updates.customIdes.map((c, i) => ({
+          id: c.id || `custom:${Date.now()}_${i}`,
+          name: c.name,
+          command: c.command
+        }));
+      }
+      if (updates.recentCollapsed !== undefined) data.recentCollapsed = !!updates.recentCollapsed;
+      if (updates.projectsCollapsed !== undefined) data.projectsCollapsed = !!updates.projectsCollapsed;
+      if (updates.openAtLogin !== undefined) setStartupEnabled(!!updates.openAtLogin);
+      sm.saveData(data, 'MCP Update App Settings', true);
+      return {
+        sortBy: data.sortBy,
+        sortDir: data.sortDir,
+        defaultIde: data.defaultIde,
+        customIdes: data.customIdes,
+        recentCollapsed: data.recentCollapsed,
+        projectsCollapsed: data.projectsCollapsed,
+        openAtLogin: getStartupEnabled()
+      };
+    },
+
+    setProjectPath: async (project, projectPath) => {
+      const data = sm.loadData();
+      if (!data.projects) data.projects = {};
+      if (!data.projects[project]) data.projects[project] = {};
+      data.projects[project].path = projectPath;
+      console.error(`[MCP Audit] ${clientLabel} setting project path for: ${project}`);
+      sm.saveData(data, `Set project path for ${project}`);
+      return true;
+    },
+
     setProjectLogo: async (project, logo) => {
-      const data = serviceManager.loadData();
+      const data = sm.loadData();
       if (!data.projects) data.projects = {};
       if (!data.projects[project]) data.projects[project] = {};
       data.projects[project].logo = logo;
-      console.error(`[MCP Audit] Client ${clientName} setting project logo for: ${project}`);
-      serviceManager.saveData(data, `Set project logo for ${project}`);
+      console.error(`[MCP Audit] ${clientLabel} setting project logo for: ${project}`);
+      sm.saveData(data, `Set project logo for ${project}`);
       return true;
     }
   };
@@ -602,18 +860,28 @@ function createMcpContext(clientName) {
 
 // ── Window and Tray Management ────────────────────────────────────────────────
 function createWindow() {
-  const iconPath = path.join(__dirname, 'assets', 'icon.png');
+  const resolveAsset = (rel) => {
+    const p = path.join(__dirname, rel);
+    if (p.includes('app.asar') && !p.includes('app.asar.unpacked')) {
+      const unpacked = p.replace('app.asar', 'app.asar.unpacked');
+      if (fs.existsSync(unpacked)) return unpacked;
+    }
+    return p;
+  };
+  const icoPath = resolveAsset(path.join('assets', 'icon.ico'));
+  const pngPath = resolveAsset(path.join('assets', 'icon.png'));
+  const iconPath = (process.platform === 'win32' && fs.existsSync(icoPath)) ? icoPath : pngPath;
 
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
     minWidth: 960,
     minHeight: 600,
-    backgroundColor: '#202025',
+    backgroundColor: '#1e1e1e',
     titleBarStyle: 'hidden',
     titleBarOverlay: {
-      color: '#28272e',
-      symbolColor: '#78787B',
+      color: '#222224',
+      symbolColor: '#8e8e93',
       height: 44
     },
     icon: iconPath,
@@ -624,7 +892,9 @@ function createWindow() {
     }
   });
 
-  const trayIcon = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
+  const trayIcon = (process.platform === 'win32' && fs.existsSync(icoPath))
+    ? nativeImage.createFromPath(icoPath)
+    : nativeImage.createFromPath(pngPath).resize({ width: 16, height: 16 });
   tray = new Tray(trayIcon);
   tray.setToolTip('DevLaunch');
   tray.setContextMenu(Menu.buildFromTemplate([
@@ -644,9 +914,9 @@ function createWindow() {
       e.preventDefault();
       const choice = dialog.showMessageBoxSync(mainWindow, {
         type: 'question',
-        buttons: ['Dừng tất cả & Thoát', 'Huỷ'],
-        title: 'Cảnh báo',
-        message: `Vẫn còn ${runningIds.length} service đang chạy. Bạn có muốn dừng tất cả và thoát không?`
+        buttons: ['Stop All & Quit', 'Cancel'],
+        title: 'Warning',
+        message: `${runningIds.length} service(s) are still running. Stop all and quit?`
       });
 
       if (choice === 0) {
@@ -695,7 +965,15 @@ ipcMain.handle('send-input', (_, { id, text }) => {
 });
 ipcMain.handle('open-url', (_, url) => shell.openExternal(url));
 ipcMain.handle('open-folder', (_, dir) => {
-  if (dir) shell.openPath(dir.replace(/^~[/\\]?/, (process.env.USERPROFILE || '') + '\\'));
+  if (dir) {
+    let normalized = dir.replace(/\\+/g, '/').replace(/\/+/g, '/');
+    if (dir.startsWith('\\\\') || dir.startsWith('//')) {
+      normalized = '/' + normalized;
+    }
+    // Resolve home directory if present (~/)
+    const resolved = normalized.replace(/^~[/\\]?/, (process.env.USERPROFILE || '') + '/');
+    shell.openPath(resolved);
+  }
 });
 ipcMain.handle('pick-folder', async () => {
   const r = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory'] });
@@ -703,7 +981,7 @@ ipcMain.handle('pick-folder', async () => {
 });
 ipcMain.handle('export-backup', async (_, data) => {
   const r = await dialog.showSaveDialog(mainWindow, {
-    title: 'Lưu file backup',
+    title: 'Save Backup File',
     defaultPath: `devlaunch-backup-${new Date().toISOString().slice(0,10)}.json`,
     filters: [{ name: 'JSON', extensions: ['json'] }]
   });
@@ -712,7 +990,7 @@ ipcMain.handle('export-backup', async (_, data) => {
 });
 ipcMain.handle('import-backup', async () => {
   const r = await dialog.showOpenDialog(mainWindow, {
-    title: 'Mở file backup', filters: [{ name: 'JSON', extensions: ['json'] }], properties: ['openFile']
+    title: 'Open Backup File', filters: [{ name: 'JSON', extensions: ['json'] }], properties: ['openFile']
   });
   if (!r.canceled && r.filePaths.length > 0) return JSON.parse(fs.readFileSync(r.filePaths[0], 'utf-8'));
   return null;
@@ -722,6 +1000,39 @@ ipcMain.handle('open-antigravity', async (_, dir) => {
   const cmd = process.platform === 'win32' ? 'cmd.exe' : 'sh';
   const args = process.platform === 'win32' ? ['/c', `antigravity "${dir}" || code "${dir}"`] : ['-c', `antigravity "${dir}" || code "${dir}"`];
   spawn(cmd, args, { shell: true });
+});
+
+ipcMain.handle('detect-ides', () => {
+  const data = serviceManager.loadData();
+  return detectInstalledIdes(data.customIdes || []);
+});
+
+ipcMain.handle('open-with-ide', (_, { ideId, dir }) => {
+  const data = serviceManager.loadData();
+  return openDirectoryWithIde({
+    ideId,
+    dir,
+    customIdes: data.customIdes || [],
+  });
+});
+
+ipcMain.handle('get-project-stats', (_, pathsByProject = {}) => {
+  const result = {};
+  const home = process.env.USERPROFILE || process.env.HOME || '';
+  for (const [proj, rawPath] of Object.entries(pathsByProject || {})) {
+    if (!rawPath || typeof rawPath !== 'string') continue;
+    try {
+      const resolved = path.normalize(rawPath.replace(/^~[/\\]?/, home + path.sep));
+      if (fs.existsSync(resolved)) {
+        const st = fs.statSync(resolved);
+        result[proj] = {
+          birthtimeMs: st.birthtimeMs || st.ctimeMs || st.mtimeMs,
+          mtimeMs: st.mtimeMs || st.ctimeMs,
+        };
+      }
+    } catch (e) {}
+  }
+  return result;
 });
 
 // MCP GUI configuration APIs
@@ -753,3 +1064,42 @@ ipcMain.handle('save-mcp-config', (_, { enabled, port }) => {
   }
   return { ok: true };
 });
+
+// ── Windows / OS Startup Setting ──────────────────────────────────────────────
+function getLoginItemOptions() {
+  if (!app || typeof app.getPath !== 'function') return {};
+  return app.isPackaged
+    ? { path: process.execPath }
+    : { path: process.execPath, args: [app.getAppPath()] };
+}
+
+function getStartupEnabled() {
+  if (!app || typeof app.getLoginItemSettings !== 'function') return false;
+  try {
+    return !!app.getLoginItemSettings(getLoginItemOptions()).openAtLogin;
+  } catch (e) {
+    return false;
+  }
+}
+
+function setStartupEnabled(enabled) {
+  if (!app || typeof app.setLoginItemSettings !== 'function') {
+    return { ok: false, enabled: false, error: 'Login item API unavailable' };
+  }
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: !!enabled,
+      ...getLoginItemOptions()
+    });
+    return { ok: true, enabled: getStartupEnabled() };
+  } catch (e) {
+    return { ok: false, enabled: getStartupEnabled(), error: e.message };
+  }
+}
+
+ipcMain.handle('get-startup-setting', () => ({
+  enabled: getStartupEnabled(),
+  isPackaged: !!app.isPackaged
+}));
+
+ipcMain.handle('set-startup-setting', (_, enabled) => setStartupEnabled(enabled));

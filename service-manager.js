@@ -11,6 +11,7 @@ class ServiceManager extends EventEmitter {
     this.processes = {}; // serviceId -> { proc, logs[] }
     this.pids = {};      // serviceId -> lastKnownPid
     this.isQuitting = false;
+    this._lastGoodData = null;
     try {
       fs.mkdirSync(this.userDataPath, { recursive: true });
     } catch (e) {}
@@ -24,17 +25,33 @@ class ServiceManager extends EventEmitter {
         if (!data.services) data.services = [];
         if (!data.projects) data.projects = {};
         if (!data.projectOrder) data.projectOrder = [];
+        if (!data.sortBy) data.sortBy = 'custom';
+        if (!data.sortDir) data.sortDir = 'asc';
+        if (data.defaultIde === undefined) data.defaultIde = '';
+        if (!Array.isArray(data.customIdes)) data.customIdes = [];
+        if (data.recentCollapsed === undefined) data.recentCollapsed = false;
+        if (data.projectsCollapsed === undefined) data.projectsCollapsed = false;
         if (!data.mcpPort) data.mcpPort = 20263;
         if (data.mcpEnabled === undefined) data.mcpEnabled = false; // secure default: false
+        this._lastGoodData = JSON.parse(JSON.stringify(data));
         return data;
       }
     } catch (e) {
       console.error('[ServiceManager] Failed to load data:', e);
+      if (this._lastGoodData) {
+        return JSON.parse(JSON.stringify(this._lastGoodData));
+      }
     }
     return { 
       services: [], 
       projects: {}, 
       projectOrder: [], 
+      sortBy: 'custom',
+      sortDir: 'asc',
+      defaultIde: '',
+      customIdes: [],
+      recentCollapsed: false,
+      projectsCollapsed: false,
       backupDir: null,
       mcpPort: 20263,
       mcpEnabled: false
@@ -48,7 +65,50 @@ class ServiceManager extends EventEmitter {
         ...existing,
         ...newData
       };
-      fs.writeFileSync(this.dataFile, JSON.stringify(merged, null, 2), 'utf-8');
+
+      // Preserve existing project logos unless explicitly cleared (null) or updated
+      if (newData.projects && typeof newData.projects === 'object' && existing.projects && typeof existing.projects === 'object') {
+        Object.keys(merged.projects).forEach(k => {
+          const prevLogo = existing.projects[k]?.logo;
+          const nextMeta = merged.projects[k];
+          if (prevLogo && nextMeta && nextMeta.logo === undefined) {
+            nextMeta.logo = prevLogo;
+          }
+        });
+      }
+
+      const normalizePath = (p) => {
+        if (typeof p !== 'string') return p;
+        let normalized = p.replace(/\\+/g, '/').replace(/\/+/g, '/');
+        if (p.startsWith('\\\\') || p.startsWith('//')) {
+          normalized = '/' + normalized;
+        }
+        return normalized;
+      };
+
+      if (merged.services && Array.isArray(merged.services)) {
+        merged.services.forEach(s => {
+          if (s.dir) s.dir = normalizePath(s.dir);
+        });
+      }
+      if (merged.projects && typeof merged.projects === 'object') {
+        Object.keys(merged.projects).forEach(k => {
+          if (merged.projects[k] && merged.projects[k].path) {
+            merged.projects[k].path = normalizePath(merged.projects[k].path);
+          }
+        });
+      }
+
+      const serialized = JSON.stringify(merged, null, 2);
+      const tmpFile = this.dataFile + '.tmp';
+      try {
+        fs.writeFileSync(tmpFile, serialized, 'utf-8');
+        fs.renameSync(tmpFile, this.dataFile);
+      } catch (writeErr) {
+        try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch (e) {}
+        fs.writeFileSync(this.dataFile, serialized, 'utf-8');
+      }
+      this._lastGoodData = JSON.parse(serialized);
       this.emit('services-updated', merged);
 
       if (!skipBackup && merged.backupDir && fs.existsSync(merged.backupDir)) {
@@ -118,6 +178,23 @@ class ServiceManager extends EventEmitter {
     return this.processes[id]?.logs || [];
   }
 
+  clearLogs(id) {
+    if (this.processes[id]) {
+      this.processes[id].logs = [];
+      return true;
+    }
+    return false;
+  }
+
+  sendInput(id, text) {
+    const entry = this.processes[id];
+    if (entry?.proc && entry.proc.stdin) {
+      entry.proc.stdin.write(String(text ?? '') + '\n');
+      return true;
+    }
+    return false;
+  }
+
   getRunningIds() {
     return Object.keys(this.processes).map(Number);
   }
@@ -141,6 +218,28 @@ class ServiceManager extends EventEmitter {
 
     const rawDir = service.dir || process.env.USERPROFILE || 'C:\\';
     const cwd = rawDir.replace(/^~[/\\]?/, (process.env.USERPROFILE || 'C:\\Users\\user') + '\\');
+
+    // Merge optional project-level environment variables (KEY=VALUE lines)
+    let projEnv = {};
+    try {
+      const data = this.loadData();
+      const rawEnv = data.projects?.[service.project]?.env;
+      if (typeof rawEnv === 'string' && rawEnv.trim()) {
+        rawEnv.split(/\r?\n/).forEach(line => {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith('#')) return;
+          const eqIdx = trimmed.indexOf('=');
+          if (eqIdx > 0) {
+            const key = trimmed.slice(0, eqIdx).trim();
+            let val = trimmed.slice(eqIdx + 1).trim();
+            if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+              val = val.slice(1, -1);
+            }
+            if (key) projEnv[key] = val;
+          }
+        });
+      }
+    } catch (e) {}
 
     const sendLog = (type, text) => {
       const trimmed = text.trim();
@@ -193,7 +292,7 @@ class ServiceManager extends EventEmitter {
       const proc = spawn(cmd, args, {
         cwd,
         shell: true,
-        env: { ...process.env },
+        env: { ...process.env, ...projEnv },
         windowsHide: true
       });
 
@@ -214,12 +313,12 @@ class ServiceManager extends EventEmitter {
       });
 
       proc.on('spawn', () => {
-        sendLog('success', `✓ Đã khởi động (PID: ${proc.pid})`);
+        sendLog('success', `✓ Started (PID: ${proc.pid})`);
         this.emit('status-change', { id: service.id, status: 'running', pid: proc.pid });
       });
 
       proc.on('error', err => {
-        sendLog('error', `Không thể khởi động: ${err.message}`);
+        sendLog('error', `Failed to start: ${err.message}`);
         if (!this.isQuitting) {
           this.emit('status-change', { id: service.id, status: 'error' });
         }
@@ -227,7 +326,7 @@ class ServiceManager extends EventEmitter {
       });
 
       proc.on('close', code => {
-        sendLog(code === 0 ? 'plain' : 'warn', `Tiến trình kết thúc (code: ${code})`);
+        sendLog(code === 0 ? 'plain' : 'warn', `Process exited (code: ${code})`);
         if (!this.isQuitting) {
           this.emit('status-change', { id: service.id, status: code === 0 ? 'stopped' : 'error' });
         }
@@ -238,7 +337,7 @@ class ServiceManager extends EventEmitter {
     } catch (err) {
       this.emit('log', { 
         id: service.id, 
-        line: { time: new Date().toLocaleTimeString(), type: 'error', text: 'Lỗi: ' + err.message } 
+        line: { time: new Date().toLocaleTimeString(), type: 'error', text: 'Error: ' + err.message } 
       });
       this.emit('status-change', { id: service.id, status: 'error' });
       delete this.processes[service.id];

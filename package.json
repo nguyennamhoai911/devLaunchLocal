@@ -1,7 +1,7 @@
 {
   "name": "devlaunch",
-  "version": "1.0.0",
-  "description": "Quản lý localhost dễ dàng",
+  "version": "1.2.0",
+  "description": "Manage local dev projects and services with MCP support",
   "author": "Antigravity",
   "main": "main.js",
   "scripts": {
@@ -14,16 +14,44 @@
     "appId": "com.devlaunch.app",
     "productName": "DevLaunch",
     "directories": { "output": "dist" },
+    "files": [
+      "main.js",
+      "preload.js",
+      "service-manager.js",
+      "mcp-handler.js",
+      "mcp-server.js",
+      "ide-detector.js",
+      "index.html",
+      "logo-devLaunch.svg",
+      "logo-devLaunch.png",
+      "logo-ag-icon.svg",
+      "logo-ag-light.svg",
+      "assets/**/*",
+      "build/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "assets/**/*",
+      "mcp-server.js",
+      "mcp-handler.js",
+      "service-manager.js",
+      "ide-detector.js"
+    ],
     "win": {
-      "icon": "assets/icon.png",
+      "icon": "assets/icon.ico",
       "target": ["nsis", "portable"]
     },
     "nsis": {
       "oneClick": false,
+      "perMachine": false,
       "allowToChangeInstallationDirectory": true,
+      "deleteAppDataOnUninstall": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "DevLaunch"
+      "shortcutName": "DevLaunch",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
+      "installerHeaderIcon": "assets/icon.ico"
     }
   },
   "devDependencies": {
